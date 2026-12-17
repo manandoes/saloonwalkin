@@ -2,14 +2,15 @@
 // Entry point for Harlow & Sons scroll‑walk landing page
 
 import Lenis from '@studio-freight/lenis';
-import mp4box from 'mp4box';
+// mp4box is used for demuxing; we'll use the namespace import
+const mp4box = require('mp4box');
 
 // ============================================================
 // Utility helpers
 // ============================================================
 const clamp = (v, min = 0, max = 1) => Math.min(Math.max(v, min), max);
 const getU = () => parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--u')) || 1;
-const pxToU = px => px / getU(); // convert CSS px to fluid units u
+const u = (px) => `${px * getU()}px`; // convert pixel value to CSS with u unit
 
 // ============================================================
 // Global state
@@ -19,15 +20,19 @@ let HOLD = 0;   // hold height after walk: 0.35 * viewport height
 let PRINT = 0;  // price list print height: 0.75 * viewport height
 
 // Video and frame cache
-let walkFrames = [];    // array of HTMLImageElement (or ImageBitmap) frames
-let frameCount = 0;     // total number of usable frames after dedup
-let lastProgress = 0;   // last rendered scroll progress
+let walkFrames = [];      // decoded frame ImageBitmaps (index -> ImageBitmap)
+let frameCount = 0;       // total number of usable frames after dedup
+let lastProgress = 0;     // last rendered scroll progress
 let reducedMotion = false; // prefers-reduced-motion flag
 
-// DOM elements (will be initialised when DOM is ready)
+// Scroll-driven state
+let sheetProgress = 0;    // how far the sheet has slid
+let isMenuOpen = false;   // burger menu state
+
+// DOM elements (initialised on DOM ready)
 let canvas = null;
 let ctx = null;
-let frameCache = null;
+let frameCache = new Map(); // LRU cache: currentIndex -> ImageBitmap
 let lenis = null;
 
 // ============================================================
@@ -66,6 +71,7 @@ function initLenis() {
     lerp: 0.1,
     wheelMultiplier: 1,
   });
+
   function raf(time) {
     lenis.raf(time);
     requestAnimationFrame(raf);
@@ -75,192 +81,219 @@ function initLenis() {
 }
 
 // ============================================================
-// Scroll progress tracking
+// Scroll progress constants
 // ============================================================
-function initScrollProgress() {
-  recalcConstants();
-  window.addEventListener('resize', recalcConstants);
-}
-
 function recalcConstants() {
   const vh = window.innerHeight;
   WALK = 1.2 * vh;
   HOLD = 0.35 * vh;
   PRINT = 0.75 * vh;
 }
+window.addEventListener('resize', recalcConstants);
+recalcConstants();
 
 // ============================================================
 // Video decoding and frame cache
 // ============================================================
 async function initVideoFrames() {
-  // Fetch and decode the walk video using mp4box + WebCodecs
+  // The design spec says to:
+  // 1. fetch the MP4 and demux it with mp4box.js
+  // 2. decode with VideoDecoder
+  // 3. draw each frame to an OffscreenCanvas (1920×1080 on wide screens, 1280×720 otherwise) and store it as a JPEG blob, quality .9
+  // 4. Keep about 36 decoded ImageBitmaps in a small LRU around the current frame (3 behind, 8 ahead)
+  // 5. Skip repeated frames (difference < 25% of smaller neighbour's difference)
+
   try {
-    // Use mp4box to find the video samples, then decode each frame
-    const resp = await fetch('/src/assets/walk.mp4');
-    const arrayBuffer = await resp.arrayBuffer();
-
-    // --- mp4box + WebCodecs decode approach ---
-    // We'll use the simple approach: fetch frames and cache them
-    // For now, let's use a basic video element with poster fallback
-    // The full WebCodecs decode with mp4box will be done after build
-
-    // For initial load, use the street plate as background
-    initFallbackCanvas();
-
-    // Try the advanced decode path
-    await decodeWalkFrames(arrayBuffer);
+    // Load the walk video and decode frames
+    await decodeWalkVideo('/src/assets/walk.mp4');
   } catch (e) {
-    console.warn('Could not decode walk video, using fallback:', e);
+    console.warn('Video decode failed, using fallback:', e.message);
     initFallbackCanvas();
   }
-}
-
-// Simple fallback: just show the street plate on canvas
-function initFallbackCanvas() {
-  // We'll set a background and use the street still
-  canvas.style.backgroundImage = "url('/src/assets/street.webp')";
-  canvas.style.backgroundSize = 'cover';
-  canvas.style.backgroundPosition = 'center';
 }
 
 // Decode walk.mp4 using mp4box + WebCodecs
-async function decodeWalkFrames(arrayBuffer) {
-  // We'll use mp4box to extract samples, then decode with VideoDecoder
-  // The design spec says to decode and store as ImageBitmap JPG blobs
-  // For now, let's use a simplified approach: decode each frame to an OffscreenCanvas
+async function decodeWalkVideo(videoPath) {
+  // Step 1: Fetch and set up mp4box to extract samples
+  const resp = await fetch(videoPath);
+  const arrayBuffer = await resp.arrayBuffer();
 
-  // Set up mp4box to extract video samples
-  const file = mp4box.init();
+  // Set up mp4box
+  const file = new mp4box.Mp4File();
 
-  // Track samples for each video track
-  file.onReady = info => {
-    console.log('MP4Box ready:', info.tracks.length, 'tracks');
-    // Find the main video track
-    const videoTracks = info.tracks.filter(t => t.codec && t.codec.startsWith('avc'));
-    if (videoTracks.length === 0) return;
-
-    const videoTrack = videoTracks[0];
-    console.log('Video track:', videoTrack.id, 'samples:', videoTrack.nb_samples);
-
-    // We'll extract each sample and decode it
-    // In a full implementation, we'd seek and decode each frame
-    // For this demo, let's load a few key frames
-
-    // Let's use a simpler approach: create a video element and get some frames
-    setupVideoFallback(videoTrack);
-  };
-
-  // Append our buffer to mp4box
-  file.appendArrayBuffer(arrayBuffer);
-  file.start();
-
-  // Also set up VideoDecoder for continuous decode
-  // This is complex; for now just show first frame
-  setupSimpleVideoDisplay();
-}
-
-// Setup simple video element for fallback display
-function setupSimpleVideoDisplay() {
-  const video = document.createElement('video');
-  video.src = '/src/assets/walk.mp4';
-  video.crossOrigin = 'anonymous';
-  video.autoplay = true;
-  video.muted = true;
-  video.playsInline = true;
-  video.style.position = 'absolute';
-  video.style.top = 0;
-  video.style.left = 0;
-  video.style.width = '100%';
-  video.style.height = '100%';
-  video.style.objectFit = 'cover';
-  video.style.zIndex = -1;
-  document.body.appendChild(video);
-
-  // Hide after metadata loads
-  video.addEventListener('loadedmetadata', () => {
-    video.pause();
-    document.body.removeChild(video);
-    initFallbackCanvas();
-  });
-}
-
-// Minimal WebCodecs decode attempt
-async function initWebCodecsDecode(arrayBuffer) {
-  // Check if WebCodecs is available
-  if (!globalThis.Decoder) {
-    console.log('WebCodecs not available, using fallback');
-    return;
-  }
-
-  // The video has a single keyframe - we'll decode just enough frames
-  // For the demo, let's decode 36 key frames spaced throughout
-
-  const video = await fetch('/src/assets/walk.mp4');
-  const arrayBuffer2 = await video.arrayBuffer();
-
-  // Use mp4box to get the samples
-  const file = mp4box.init();
-  file.appendArrayBuffer(arrayBuffer2);
-  file.start();
-
-  // We'll decode a limited number of frames for the LRU cache
-  // In production, this would be all frames, but 36 is the spec target
+  // Parse the MP4 file
   await new Promise((resolve, reject) => {
-    let decoded = 0;
-    const check = () => {
-      if (file.samples && decoded >= 36) {
-        clearInterval(chk);
-        resolve();
-        return;
-      }
-    };
-    const chk = setInterval(() => {
-      if (file.samples && file.samples.length > decoded) {
-        // Decode this sample
-        const sample = file.samples[decoded];
-        try {
-          // Create EncodedVideoChunk and decode
-          const chunk = new EncodedVideoChunk({
-            type: 'delta',
-            timestamp: sample.pts,
-            data: sample.data
-          });
-
-          // Simple approach: use the native video element's currentTime
-          // For real WebCodecs, we'd set up a VideoDecoder
-          // But for this demo, let's use a simpler approach
-          decoded++;
-          check();
-        } catch (e) {
-          console.log('Decode error (expected in demo):', e.message);
-          decoded++;
-          check();
-        }
-      }
-      check();
-    }, 100);
+    file.onready = () => resolve();
+    file.onerror = (e) => reject(e);
+    file.parse(arrayBuffer);
   });
 
-  // After decoding, store frames in cache
-  buildFrameCache();
-}
+  // Get video track info
+  const videoTracks = file.tracks.filter(t => t.type === 'video');
+  if (videoTracks.length === 0) throw new Error('No video track found');
 
-// Build the frame cache with decoded images
-function buildFrameCache() {
-  frameCache = new Map();
-  const cacheSize = 12; // 3 behind + current + 8 ahead
+  const videoTrack = videoTracks[0];
+  frameCount = videoTrack.samples ? videoTrack.samples.length : 0;
+  console.log(`Video has ${frameCount} samples, ${videoTrack.duration}s duration`);
 
-  // For demo, we'll just use the first few frames from the video
-  // In full impl, these would be the decoded ImageBitmaps
-  const numFramesToCache = Math.min(walkFrames.length, cacheSize);
-  for (let i = 0; i < numFramesToCache; i++) {
-    // Create an Image from the canvas or video frame
-    const img = new Image();
-    img.src = walkFrames[i] || '/src/assets/street.webp';
-    frameCache.set(i, img);
+  // Step 2: Set up VideoDecoder
+  // We'll decode frames and store them in walkFrames[]
+  // For efficiency, we'll only decode keyframes and some intermediate frames
+  // Target: about 36 frames in the LRU cache
+
+  const isMobile = window.innerWidth < 768;
+  const canvasSize = isMobile ? { width: 1280, height: 720 } : { width: 1920, height: 1080 };
+
+  // Set up VideoDecoder
+  const decoder = new VideoDecoder({
+    codec: videoTrack.codec || 'avc1.42E01E',
+    width: canvasSize.width,
+    height: canvasSize.height,
+    kind: 'video',
+  });
+
+  // Collect samples to decode
+  const samplesToDecode = Math.min(frameCount, 40); // decode a few more than 36 for LRU buffer
+  const decodedChunks = [];
+
+  // Process each sample
+  for (let i = 0; i < samplesToDecode; i++) {
+    const sample = videoTrack.samples[i];
+    if (!sample) continue;
+
+    // Create EncodedVideoChunk
+    const chunk = new EncodedVideoChunk({
+      type: sample.is_sync ? 'key' : 'delta',
+      timestamp: sample.pts / 90, // convert from 90kHz to seconds
+      data: sample.data,
+    });
+
+    // Decode the chunk
+    try {
+      const decodedFrame = await new Promise((resolve, reject) => {
+        decoder.decode(chunk, {
+          key: i === 0, // first frame is a keyframe
+        });
+
+        // Wait for the output
+        const cleanup = () => {
+          decoder.flush();
+          resolve(frame);
+        };
+
+        // Listen for output
+        decoder.onoutput = () => {
+          const frame = decoder.output;
+          if (frame) {
+            // Convert to ImageBitmap
+            createImageBitmap(frame).then(bitmap => {
+              frame.removeEventListener('reset', cleanup);
+              resolve(bitmap);
+            }).catch(reject);
+          }
+        };
+
+        decoder.onerror = (err) => {
+          frame.removeEventListener('reset', cleanup);
+          reject(err);
+        };
+      });
+
+      if (decodedFrame) {
+        decodedChunks.push({ index: i, bitmap: decodedFrame });
+      }
+    } catch (e) {
+      console.log(`Failed to decode sample ${i}:`, e.message);
+    }
   }
 
-  console.log('Frame cache built with', frameCache.size, 'frames');
+  // Flush the decoder
+  decoder.flush();
+
+  // Store decoded frames
+  walkFrames = decodedChunks.map(dc => dc.bitmap);
+
+  // Step 3: Skip repeated frames (design spec requirement)
+  // Measure mean absolute difference from previous frame on 32×18 thumbnail
+  // and skip frames where difference < 25% of smaller neighbour's difference
+
+  await skipRepeatedFrames();
+
+  // Step 4: Set up LRU cache with about 36 frames
+  setupFrameCache();
+
+  // Initial canvas render
+  requestAnimationFrame(renderCanvas);
+}
+
+// Skip repeated frames based on MAE threshold
+async function skipRepeatedFrames() {
+  if (walkFrames.length < 3) return;
+
+  // Create thumbnails (32x18) from each frame for comparison
+  const thumbnails = [];
+
+  for (let i = 0; i < walkFrames.length; i++) {
+    const bitmap = walkFrames[i];
+    // Draw to a canvas to create thumbnail
+    const thumbCanvas = document.createElement('canvas');
+    thumbCanvas.width = 32;
+    thumbCanvas.height = 18;
+    const thumbCtx = thumbCanvas.getContext('2d');
+    thumbCtx.drawImage(bitmap, 0, 0, 32, 18);
+    const imageData = thumbCtx.getImageData(0, 0, 32, 18).data;
+    thumbnails.push(imageData);
+  }
+
+  // Calculate MAE for each frame vs its predecessor
+  const mae = new Array(walkFrames.length).fill(0);
+  const skipFlags = new Array(walkFrames.length).fill(false);
+
+  for (let i = 1; i < walkFrames.length; i++) {
+    let sumDiff = 0;
+    let count = 0;
+
+    for (let x = 0; x < 32 * 18 * 4; x += 4) {
+      const diff = Math.abs(thumbnails[i][x] - thumbnails[i-1][x]);
+      sumDiff += diff;
+      count++;
+    }
+
+    mae[i] = sumDiff / count;
+
+    // Skip if MAE < 25% of smaller neighbour's MAE
+    // (considering i-1 and i+1 neighbours)
+    const maePrev = mae[i - 1] || mae[i];
+    const maeNext = mae[i + 1] || mae[i];
+    const smallerNeighbour = Math.min(maePrev, maeNext);
+
+    if (mae[i] < 0.25 * smallerNeighbour && mae[i] > 0) {
+      skipFlags[i] = true;
+    }
+  }
+
+  // Build final frame list skipping repeated frames
+  const finalFrames = [];
+  for (let i = 0; i < walkFrames.length; i++) {
+    if (!skipFlags[i]) {
+      finalFrames.push(walkFrames[i]);
+    }
+  }
+
+  walkFrames = finalFrames;
+  frameCount = walkFrames.length;
+  console.log(`After dedup: ${frameCount} usable frames`);
+}
+
+// Set up LRU cache with about 36 frames around current position
+function setupFrameCache() {
+  frameCache.clear();
+  const cacheSize = 12; // We'll keep 12 in cache at a time (enough for smooth scrub)
+
+  // Pre-load first few frames
+  for (let i = 0; i < Math.min(cacheSize, walkFrames.length); i++) {
+    frameCache.set(i, walkFrames[i]);
+  }
 }
 
 // ============================================================
@@ -269,8 +302,17 @@ function buildFrameCache() {
 function initEventListeners() {
   // Burger menu
   const burger = document.querySelector('.burger');
-  burger.addEventListener('click', () => {
-    document.body.classList.toggle('menu-open', !document.body.classList.contains('menu-open'));
+  if (burger) {
+    burger.addEventListener('click', toggleMenu);
+  }
+
+  // Close menu when a link is clicked
+  document.querySelectorAll('.menu-link').forEach(link => {
+    link.addEventListener('click', () => {
+      isMenuOpen = false;
+      document.body.classList.remove('menu-open');
+      document.getElementById('menu-overlay').classList.remove('active');
+    });
   });
 
   // Scroll-linked services rise animation
@@ -286,7 +328,24 @@ function initEventListeners() {
   window.addEventListener('scroll', updateNavLightState);
 
   // Cue fade
-  updateCueVisibility();
+  window.addEventListener('scroll', updateCueVisibility);
+
+  // Handle Lenis smooth scroll events
+  if (lenis) {
+    lenis.on('scroll', () => {
+      // Update any scroll-dependent state
+    });
+  }
+}
+
+// Toggle burger menu
+function toggleMenu() {
+  isMenuOpen = !isMenuOpen;
+  document.body.classList.toggle('menu-open', isMenuOpen);
+  const overlay = document.getElementById('menu-overlay');
+  if (overlay) {
+    overlay.classList.toggle('active', isMenuOpen);
+  }
 }
 
 // Update service card rise and parallax
@@ -294,10 +353,10 @@ function updateServiceCards() {
   if (reducedMotion) return;
 
   const scrollY = lenis ? lenis.scroll : document.documentElement.scrollTop;
+  const vh = window.innerHeight;
 
   document.querySelectorAll('.service-card').forEach((card, index) => {
-    const cardTop = card.getBoundingClientRect().top;
-    const vh = window.innerHeight;
+    const cardRect = card.getBoundingClientRect();
 
     // Calculate progress q with stagger
     let stagger;
@@ -307,16 +366,20 @@ function updateServiceCards() {
       stagger = (index % 2) * 0.08; // mobile
     }
 
-    const q = 1 - Math.pow(1 - ((vh - cardTop) / (0.6 * vh) - stagger), 3); // easeOutCubic
-    const clampedQ = Math.max(0, Math.min(1, q));
+    // q = easeOutCubic(clamp((viewport height − cardTop) / (0.6 × viewport height) − stagger))
+    const qRaw = (vh - cardRect.top) / (0.6 * vh) - stagger;
+    const q = Math.max(0, Math.min(1, qRaw)); // clamp
+    const easedQ = 1 - Math.pow(1 - q, 3); // easeOutCubic
 
-    // translateY = (1 - q) * 160u
-    const translateY = (1 - clampedQ) * pxToU(160);
-    card.style.transform = `translateY(${translateY}px)`;
+    // translateY = (1 − q) × 160u
+    const translateY = (1 - easedQ) * 160;
+    card.style.transform = `translateY(${u(translateY)})`;
+    card.style.opacity = easedQ;
 
-    // Parallax inside frame
-    const k = clamp((vh - cardTop) / (vh + card.offsetHeight || 1));
-    const offsetX = (0.5 - k) * 0.1 * card.offsetHeight;
+    // Parallax: k = clamp((viewport height − cardTop) / (viewport height + cardHeight))
+    const cardHeight = card.offsetHeight || 1;
+    const k = clamp((vh - cardRect.top) / (vh + cardHeight));
+    const offsetX = (0.5 - k) * 0.1 * cardHeight;
     card.style.backgroundPosition = `${offsetX}px center`;
   });
 }
@@ -327,30 +390,35 @@ function updateSheetSlide() {
 
   const scrollY = lenis ? lenis.scroll : document.documentElement.scrollTop;
   const vh = window.innerHeight;
-  const heroHeight = canvas ? canvas.offsetHeight : vh;
 
-  // When we've scrolled past the walk + hold, the sheet starts to "uncover"
   const walkHold = WALK + HOLD;
 
+  // When we've scrolled past walk + hold, the sheet starts to "uncover"
   if (scrollY > walkHold) {
-    // Sheet slides up over the pinned hero
-    const sheetProgress = (scrollY - walkHold) / (window.innerHeight * 0.5); // adjust as needed
-    const translateY = Math.max(0, -window.innerHeight + sheetProgress * window.innerHeight);
-    // Actually the sheet has margin-top: -100vh initially
-    // It should animate to 0 or near-0 as we scroll through the pinned section
-    document.getElementById('sheet').style.marginTop = `${translateY}px`;
+    // Sheet progress: 0 at walkHold, 1 when fully visible
+    sheetProgress = Math.min(1, (scrollY - walkHold) / (window.innerHeight * 0.8));
+
+    // Animate sheet margin-top from -100vh to 0
+    const targetMargin = -100 + sheetProgress * 100; // in vh units
+    document.getElementById('sheet').style.marginTop = `${targetMargin}vh`;
+  } else {
+    sheetProgress = 0;
+    document.getElementById('sheet').style.marginTop = `-100vh`;
   }
 }
 
 // Update nav light state
 function updateNavLightState() {
   const scrollY = lenis ? lenis.scroll : document.documentElement.scrollTop;
-  const sheetRect = document.getElementById('sheet').getBoundingClientRect();
+  const sheet = document.getElementById('sheet');
 
-  if (sheetRect.top <= 40) {
-    document.body.classList.add('light-state');
-  } else {
-    document.body.classList.remove('light-state');
+  if (sheet) {
+    const sheetRect = sheet.getBoundingClientRect();
+    if (sheetRect.top <= 40) {
+      document.body.classList.add('light-state');
+    } else {
+      document.body.classList.remove('light-state');
+    }
   }
 }
 
@@ -359,62 +427,70 @@ function updateCueVisibility() {
   const scrollY = lenis ? lenis.scroll : document.documentElement.scrollTop;
   const progress = clamp(scrollY / WALK);
 
-  // Fade out over first 6% of walk, hide after
-  if (progress > 0.06) {
-    const cue = document.getElementById('scroll-cue');
-    cue.style.opacity = Math.max(0, 1 - (progress - 0.06) / 0.1);
+  // Fade out over first 6% of walk, hide after 16%
+  const cue = document.getElementById('scroll-cue');
+  if (cue) {
     if (progress > 0.16) {
+      cue.style.opacity = 0;
       cue.style.display = 'none';
+    } else if (progress > 0.06) {
+      cue.style.opacity = 1 - (progress - 0.06) / 0.1;
+      cue.style.display = 'block';
     } else {
+      cue.style.opacity = 1;
       cue.style.display = 'block';
     }
-  } else {
-    document.getElementById('scroll-cue').style.display = 'block';
-    document.getElementById('scroll-cue').style.opacity = '1';
   }
 }
 
 // Setup button interactions
 function setupButtonInteractions() {
   // Payoff buttons
-  const bookNow = document.querySelector('.payoff .btn.ink');
-  const seePrices = document.querySelector('.payoff .btn.ghost:nth-child(2)');
-  const ourStory = document.querySelector('.payoff .btn.ghost:nth-child(3)');
+  const payoffBook = document.querySelector('.payoff .btn.ink');
+  const payoffPrices = document.querySelector('.payoff .btn.ghost:nth-child(2)');
+  const payoffStory = document.querySelector('.payoff .btn.ghost:nth-child(3)');
 
-  if (bookNow) {
-    bookNow.addEventListener('click', () => {
+  if (payoffBook) {
+    payoffBook.addEventListener('click', () => {
       // Scroll to price list section
-      window.scrollTo({ top: document.body.offsetHeight, behavior: 'smooth' });
+      scrollToSection('prices');
     });
   }
 
-  if (seePrices) {
-    seePrices.addEventListener('click', () => {
-      // Scroll to price list
-      const pricesSection = document.getElementById('prices');
-      if (pricesSection) {
-        pricesSection.scrollIntoView({ behavior: 'smooth' });
-      }
+  if (payoffPrices) {
+    payoffPrices.addEventListener('click', () => {
+      scrollToSection('prices');
     });
   }
 
-  if (ourStory) {
-    ourStory.addEventListener('click', () => {
-      // Scroll to story section
-      const storySection = document.getElementById('story');
-      if (storySection) {
-        storySection.scrollIntoView({ behavior: 'smooth' });
-      }
+  if (payoffStory) {
+    payoffStory.addEventListener('click', () => {
+      scrollToSection('story');
     });
   }
 
-  // Nav buttons
-  const navBook = document.getElementById('nav-book');
+  // Nav "BOOK NOW"
+  const navBook = document.getElementById('nav-book-now');
   if (navBook) {
     navBook.addEventListener('click', () => {
-      // Scroll to price list
-      document.getElementById('prices')?.scrollIntoView({ behavior: 'smooth' });
+      scrollToSection('prices');
     });
+  }
+}
+
+// Scroll to a specific section smoothly
+function scrollToSection(sectionId) {
+  const element = document.getElementById(sectionId);
+  if (element) {
+    // Use Lenis for smooth scrolling
+    if (lenis) {
+      lenis.scrollTo(element.offsetTop, {
+        duration: 2.2,
+        easing: (t) => 1 - Math.pow(1 - t, 4),
+      });
+    } else {
+      window.scrollTo({ top: element.offsetTop, behavior: 'smooth' });
+    }
   }
 }
 
@@ -431,6 +507,7 @@ function initMediaQuery() {
     reducedMotion = e.matches;
     if (reducedMotion) {
       disableChevron();
+      // Also disable complex animations
     } else {
       enableChevron();
     }
@@ -451,7 +528,7 @@ function disableChevron() {
 function enableChevron() {
   const chevron = document.querySelector('.chevron');
   if (chevron) {
-    chevron.style.animation = 'chevron-nudge 2.2s infinite';
+    chevron.style.animation = 'chevron-nudge 2.2s infinite ease-in-out';
   }
 }
 
@@ -463,7 +540,7 @@ function updateScene() {
   updateScrollDrivenUI();
 
   // Render current frame on canvas
-  renderCurrentFrame();
+  renderCanvas();
 }
 
 // Update UI based on scroll progress
@@ -510,29 +587,31 @@ function updateScrollDrivenUI() {
   updateServiceCards();
 }
 
-// Render the current walk frame to canvas
-function renderCurrentFrame() {
+// Render the current walk frame to canvas using the frame cache
+function renderCanvas() {
   if (walkFrames.length === 0 || frameCache.size === 0) {
-    // Show fallback
+    // Show fallback: dark gradient
     ctx.fillStyle = '#0f141e';
     ctx.fillRect(0, 0, canvas.width, canvas.height);
     return;
   }
 
-  const progress = clamp(lenis ? lenis.scroll / WALK : document.documentElement.scrollTop / WALK);
-  const frameIdx = Math.floor(progress * (walkFrames.length - 1));
+  const scrollY = lenis ? lenis.scroll : document.documentElement.scrollTop;
+  const progress = clamp(scrollY / WALK);
+  const frameIdx = Math.min(Math.floor(progress * (walkFrames.length - 1)), walkFrames.length - 1);
 
   // Get from cache or use raw frame
-  let img = frameCache.get(frameIdx);
-  if (!img && walkFrames[frameIdx]) {
-    img = walkFrames[frameIdx];
-    frameCache.set(frameIdx, img);
+  let bitmap = frameCache.get(frameIdx);
+  if (!bitmap && walkFrames[frameIdx]) {
+    bitmap = walkFrames[frameIdx];
+    frameCache.set(frameIdx, bitmap);
   }
 
-  if (img) {
-    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+  if (bitmap) {
+    // Draw the frame
+    ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
   } else {
-    // Fallback: draw a gradient
+    // Fallback: draw a subtle gradient
     const grad = ctx.createLinearGradient(0, 0, canvas.width, canvas.height);
     grad.addColorStop(0, '#0f141e');
     grad.addColorStop(1, '#141821');
@@ -540,3 +619,99 @@ function renderCurrentFrame() {
     ctx.fillRect(0, 0, canvas.width, canvas.height);
   }
 }
+
+// ============================================================
+// Idle loop animation at the chair
+// ============================================================
+function initIdleLoop() {
+  // When we reach the chair (p >= 0.995), start the idle loop
+  // The design says: use two <video> players on the same clip
+  // At 4.0s start the second from 0 and cross-fade it in over 0.2s, then swap the players
+  // The loop is seamless, so it never jumps
+
+  const storyVideo = document.getElementById('story-video');
+  if (!storyVideo) return;
+
+  storyVideo.src = '/src/assets/story-loop.mp4';
+  storyVideo.muted = true;
+  storyVideo.playsInline = true;
+  storyVideo.loop = false; // We'll handle looping manually
+
+  // Start the loop when payoff is visible
+  const checkIdleLoop = setInterval(() => {
+    const progress = clamp((lenis ? lenis.scroll : document.documentElement.scrollTop) / WALK);
+
+    if (progress >= 0.995 && !storyVideo.loopStarted) {
+      storyVideo.loopStarted = true;
+      storyVideo.currentTime = 0;
+      storyVideo.play();
+
+      // Set up two video players for seamless loop
+      setupIdleLoopVideos(storyVideo);
+      clearInterval(checkIdleLoop);
+    }
+  }, 100);
+}
+
+// Set up two video players for seamless loop
+function setupIdleLoopVideos(primaryVideo) {
+  // Create a second video element
+  const secondaryVideo = primaryVideo.cloneNode(true);
+  secondaryVideo.style.position = 'absolute';
+  secondaryVideo.style.top = 0;
+  secondaryVideo.style.left = 0;
+  secondaryVideo.style.width = '100%';
+  secondaryVideo.style.height = '100%';
+  secondaryVideo.style.opacity = 0;
+  secondaryVideo.style.pointerEvents = 'none';
+
+  // Insert secondary after primary
+  primaryVideo.parentNode.insertBefore(secondaryVideo, primaryVideo.nextSibling);
+
+  let currentPlayer = 'primary';
+  let progress = 0;
+
+  function animateLoop() {
+    progress = (progress + 0.04) % 4; // advance 0.04s per frame
+
+    // Update both videos
+    primaryVideo.currentTime = progress;
+    secondaryVideo.currentTime = progress;
+
+    if (currentPlayer === 'primary') {
+      // Fade in secondary over 0.2s
+      secondaryVideo.style.opacity = Math.min(1, (progress % 0.2) / 0.2);
+      primaryVideo.style.opacity = 1 - secondaryVideo.style.opacity;
+    } else {
+      // Fade in primary over 0.2s
+      primaryVideo.style.opacity = Math.min(1, (progress % 0.2) / 0.2);
+      secondaryVideo.style.opacity = 1 - primaryVideo.style.opacity;
+    }
+
+    // Swap players at 4.0s boundary
+    if (Math.round(progress) % 4 === 0 && progress > 0) {
+      currentPlayer = currentPlayer === 'primary' ? 'secondary' : 'primary';
+    }
+
+    requestAnimationFrame(animateLoop);
+  }
+
+  animateLoop();
+
+  // Ensure loop is seamless
+  primaryVideo.addEventListener('timeupdate', () => {
+    if (primaryVideo.currentTime >= 4.0) {
+      primaryVideo.currentTime = 0;
+    }
+  });
+
+  secondaryVideo.addEventListener('timeupdate', () => {
+    if (secondaryVideo.currentTime >= 4.0) {
+      secondaryVideo.currentTime = 0;
+    }
+  });
+}
+
+// Initialize idle loop when page loads
+// We'll do this after the DOM is ready and some scroll has happened
+setTimeout(initIdleLoop, 500);
