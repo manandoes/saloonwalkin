@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Harlow &amp; Sons</title>
+  <!-- Google Fonts -->
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Archivo:wght@700;800;900&family=Instrument+Serif:ital@1&family=Inter:wght@400&family=DM+Mono:wght@400;500&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/src/styles.css" />
+</head>
+<body>
+  <!-- Navigation -->
+  <nav class="nav">
+    <div class="burger" id="burger">
+      <span></span><span></span><span></span>
+    </div>
+    <div class="book-now" id="nav-book">BOOK NOW</div>
+    <div class="wordmark" id="wordmark">HARLOW &amp; SONS</div>
+  </nav>
+
+  <!-- Hero Section -->
+  <section class="hero" id="hero">
+    <canvas id="hero-canvas"></canvas>
+    <div class="scroll-cue" id="scroll-cue">
+      <div class="cue-text">SCROLL TO STEP INSIDE</div>
+      <div class="chevron">&#x25BC;</div>
+    </div>
+    <div class="payoff" id="payoff" hidden>
+      <div class="payoff-line">Your chair is ready.</div>
+      <div class="payoff-buttons">
+        <button class="btn ink">BOOK NOW</button>
+        <button class="btn ghost">SEE PRICES</button>
+        <button class="btn ghost">OUR STORY</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- Sheet (initially hidden, slides up) -->
+  <section class="sheet" id="sheet" hidden>
+    <!-- Story -->
+    <section class="story" id="story">
+      <h2 class="label">Our story</h2>
+      <h1 class="headline">20 years, / set in / brass.</h1>
+      <p class="body">
+        Since 2004, Harlow &amp; Sons has been a home for classic barbering — sharp cuts, closer shaves and unwavering attention to detail. Built on craft, community and modern tradition, we keep things simple: great service, properly done.
+      </p>
+      <button class="btn ink story-cta">BOOK NOW</button>
+      <!-- Story video placeholder -->
+      <div class="story-video" id="story-video"></div>
+    </section>
+    <!-- Services -->
+    <section class="services" id="services">
+      <h2 class="label">Services</h2>
+      <div class="service-grid" id="service-grid">
+        <!-- Service cards will be injected via JS -->
+      </div>
+    </section>
+    <!-- Prices -->
+    <section class="prices" id="prices">
+      <h2 class="label">See our price list.</h2>
+      <div class="price-grid" id="price-grid">
+        <!-- Calculator placeholders -->
+      </div>
+    </section>
+  </section>
+
+  <script type="module" src="/src/main.js"></script>
+</body>
+</html>
